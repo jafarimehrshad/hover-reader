@@ -34,6 +34,30 @@ const isBookImages = (images, length) => isObject(images) && Array.isArray(image
   && images.placements.every((image) => isObject(image) && Number.isSafeInteger(image.offset)
     && image.offset >= 0 && image.offset <= length && Number.isSafeInteger(image.asset)
     && image.asset >= 0 && image.asset < images.assets.length && typeof image.alt === 'string');
+const between = (min, max) => (n) => typeof n === 'number' && n >= min && n <= max;
+const oneOf = (...values) => (value) => values.includes(value);
+const typeStyles = {
+  scale: between(0.5, 3.5), weight: between(100, 900), slant: oneOf('normal', 'italic', 'oblique'),
+  vertical: oneOf('sub', 'super'), decoration: oneOf('none', 'underline', 'line-through', 'underline line-through'),
+};
+const blockStyles = { ...typeStyles, before: between(0, 3), after: between(0, 3), leading: between(0, 5),
+  trailing: between(0, 5), indent: between(-5, 5), indentPercent: between(-25, 35),
+  align: oneOf('start', 'end', 'left', 'right', 'center', 'justify') };
+const blockTags = new Set(['p', 'blockquote', 'figcaption', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+function isStyledRanges(ranges, length, styles, isBlock = false) {
+  if (!Array.isArray(ranges)) return false;
+  let end = 0;
+  return ranges.every((range) => {
+    if (!isObject(range) || !Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end)
+      || range.start < end || range.end <= range.start || range.end > length
+      || (isBlock && !blockTags.has(range.tag)) || !isObject(range.style)
+      || !Object.entries(range.style).every(([key, value]) => Object.hasOwn(styles, key) && styles[key](value))) return false;
+    end = range.end;
+    return true;
+  });
+}
+const isBookLayout = (layout, length) => isObject(layout)
+  && isStyledRanges(layout.blocks, length, blockStyles, true) && isStyledRanges(layout.spans, length, typeStyles);
 const isWord = (b) => isObject(b) && isLang(b.lang) && str(b.word, 200) && b.word.trim().length > 0
   && (b.meaning === undefined || str(b.meaning, 500)) && (b.context === undefined || str(b.context, 2000))
   && (b.textId === undefined || b.textId === null || Number.isSafeInteger(b.textId));
@@ -42,7 +66,8 @@ const isReview = (b) => isObject(b) && typeof b.meaningOk === 'boolean' && typeo
 // Answered with JSON. `run` gets (body, id); null or false means it is not there (`gone` says what).
 const dbRoutes = {
   'GET /api/texts': { run: () => db.listTexts() },
-  'POST /api/texts': { valid: (b) => isText(b) && (b.images === undefined || isBookImages(b.images, b.text.length)),
+  'POST /api/texts': { valid: (b) => isText(b) && (b.images === undefined || isBookImages(b.images, b.text.length))
+      && (b.layout === undefined || isBookLayout(b.layout, b.text.length)),
     run: (b) => db.findOrAddText(b) },
   'GET /api/texts/:id': { run: (_, id) => db.openText(id) },
   'PUT /api/texts/:id': { valid: isData, run: (b, id) => db.saveText(id, b) },

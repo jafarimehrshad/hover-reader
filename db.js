@@ -29,6 +29,10 @@ db.exec(`
     text_id INTEGER PRIMARY KEY REFERENCES texts(id) ON DELETE CASCADE,
     data    TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS epub_layouts (
+    text_id INTEGER PRIMARY KEY REFERENCES texts(id) ON DELETE CASCADE,
+    data    TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS words (           -- words and phrases saved for practice
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     key        TEXT NOT NULL,                  -- lowercased, to find it again
@@ -60,6 +64,8 @@ const sql = {
   remove: db.prepare('DELETE FROM texts WHERE id = ?'),
   getImages: db.prepare('SELECT data FROM epub_images WHERE text_id = ?'),
   putImages: db.prepare('INSERT INTO epub_images (text_id, data) VALUES (?, ?) ON CONFLICT (text_id) DO UPDATE SET data = excluded.data'),
+  getLayout: db.prepare('SELECT data FROM epub_layouts WHERE text_id = ?'),
+  putLayout: db.prepare('INSERT INTO epub_layouts (text_id, data) VALUES (?, ?) ON CONFLICT (text_id) DO UPDATE SET data = excluded.data'),
   // On a duplicate, keep whichever copy holds more translations.
   importText: db.prepare(`INSERT INTO texts (hash, lang, text, data, created_at, opened_at) VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT (hash, lang) DO UPDATE SET data = excluded.data WHERE length(excluded.data) > length(texts.data)`),
@@ -101,15 +107,18 @@ export function openText(id) {
   sql.open.run(Date.now(), id);
   const { data, ...rest } = row;
   const images = sql.getImages.get(id);
-  return { ...rest, ...JSON.parse(data), ...(images && { images: JSON.parse(images.data) }) };
+  const layout = sql.getLayout.get(id);
+  return { ...rest, ...JSON.parse(data), ...(images && { images: JSON.parse(images.data) }),
+    ...(layout && { layout: JSON.parse(layout.data) }) };
 }
 
-export function findOrAddText({ text, lang, images }) {
+export function findOrAddText({ text, lang, images, layout }) {
   return transaction(() => {
     const h = hash(text), now = Date.now(), found = sql.find.get(h, lang);
     if (found && text.includes('\f') && found.text !== text) sql.setText.run(text, found.id); // now with pages
     const id = found ? found.id : sql.insert.run(h, lang, text, now, now).lastInsertRowid;
     if (images) sql.putImages.run(id, JSON.stringify(images));
+    if (layout) sql.putLayout.run(id, JSON.stringify(layout));
     return openText(id);
   });
 }

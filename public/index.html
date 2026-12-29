@@ -115,6 +115,12 @@
   .leaf-body p, #pageMeasure p { margin: 0 0 .6em; }
   .leaf-body .chapter-start:not(:first-child), #pageMeasure .chapter-start:not(:first-child) { margin-top: .75em; }
   .leaf-body p:last-child, #pageMeasure p:last-child { margin-bottom: 0; }
+  :is(.leaf-body, #pageMeasure) .epub-block {
+    margin: var(--epub-before, 0) min(var(--epub-end, 0px), 25%) var(--epub-after, .65em) min(var(--epub-start, 0px), 25%);
+    padding: 0; border: 0; background: transparent; font-size: inherit; line-height: inherit;
+    text-indent: clamp(-25%, var(--epub-indent, 0px), 35%); }
+  :is(.leaf-body, #pageMeasure) .epub-block:first-child { margin-top: 0; }
+  :is(.leaf-body, #pageMeasure) .epub-block:last-child { margin-bottom: 0; }
   .book-image { display: block; margin-inline: auto; }
   .book-image:not(:last-child) { margin-bottom: .6em; }
   #text.single > .leaf { grid-column: 1 / -1; justify-self: center; width: calc((100% - var(--column-gap)) / var(--leaves)); }
@@ -508,7 +514,7 @@ function splitLong(sentence) {
   return out;
 }
 
-function parse(raw, bookImages) {
+function parse(raw, bookImages, bookLayout) {
   const text = raw.replace(/\r\n?/g, '\n').replace(/[ \t ]+/g, ' ').trim()
     // Text copied from a PDF breaks lines mid-sentence: join those back together.
     .replace(/([^\s.!?:;"”])\n(?=\p{Ll})/gu, '$1 ');
@@ -528,7 +534,7 @@ function parse(raw, bookImages) {
         if (parts.length && ABBR.test(parts.at(-1))) parts[parts.length - 1] += segment;
         else parts.push(segment);
       }
-      const ids = parts.flatMap(splitLong).map((sentence) => {
+      for (const sentence of parts.flatMap(splitLong)) {
         const s = { id: doc.sentences.length, text: sentence, tokens: [], words: [], start: offset, end: offset + sentence.length };
         for (const seg of wordSeg.segment(sentence)) {
           if (isWord(seg)) {
@@ -541,9 +547,8 @@ function parse(raw, bookImages) {
         doc.sentences.push(s);
         wordCount += s.words.length;
         offset = s.end;
-        return s.id;
-      });
-      doc.paras.push({ start, end: offset, ids, startsChapter });
+      }
+      doc.paras.push({ start, end: offset, startsChapter });
       paragraphs.push(para);
       offset++; // one newline between paragraphs, including at a chapter break
     }
@@ -552,6 +557,8 @@ function parse(raw, bookImages) {
   if (!text.includes(PAGE_BREAK) || !doc.legacyPages.length) doc.legacyPages = [0];
   doc.text = paragraphs.join('\n');
   doc.breaks = Array.from(doc.text.matchAll(/\s+(?=\S)/gu), (match) => match.index + match[0].length);
+  doc.blocks = bookLayout?.blocks.length ? bookLayout.blocks : doc.paras;
+  doc.styles = bookLayout?.spans ?? [];
   doc.images = (bookImages?.placements ?? []).map(({ offset, asset, alt }) =>
     ({ ...bookImages.assets[asset], offset: Math.min(offset, doc.text.length), alt }))
     .sort((a, b) => a.offset - b.offset);
@@ -566,11 +573,14 @@ function parse(raw, bookImages) {
       from = image.offset;
     }
     doc.readingText = runs.join('') + doc.text.slice(from);
+  } else doc.readingText = doc.text;
+  if (doc.images.length || doc.blocks !== doc.paras) {
+    const textBreaks = doc.blocks === doc.paras ? doc.breaks : doc.breaks.concat(doc.blocks.map(({ start }) => start));
     doc.breaks = [...new Set([
-      ...doc.breaks.map((offset) => displayPosition(doc, offset)),
+      ...textBreaks.map((offset) => displayPosition(doc, offset)),
       ...doc.images.flatMap(({ start }) => [start, start + 1]),
     ])].filter((offset) => offset > 0 && offset < doc.readingText.length).sort((a, b) => a - b);
-  } else doc.readingText = doc.text;
+  }
   return doc;
 }
 
@@ -1055,15 +1065,49 @@ function imageAt(doc, position) {
   return doc.images[index]?.start === position ? index : -1;
 }
 
+function applyBookType(element, style) {
+  if (style.scale !== undefined) element.style.fontSize = style.scale + 'em';
+  if (style.weight !== undefined) element.style.fontWeight = style.weight;
+  if (style.slant) element.style.fontStyle = style.slant;
+  if (style.vertical) element.style.verticalAlign = style.vertical;
+  if (style.decoration) element.style.textDecorationLine = style.decoration;
+}
+
+function appendBookText(element, text, from, styles) {
+  const to = from + text.length;
+  let start = from;
+  for (let i = upperBound(styles, from, (span) => span.end); i < styles.length && styles[i].start < to; i++) {
+    const { start: styledStart, end, style } = styles[i];
+    if (start < styledStart) element.append(text.slice(start - from, styledStart - from));
+    const span = document.createElement('span');
+    applyBookType(span, style);
+    span.textContent = text.slice(Math.max(start, styledStart) - from, Math.min(end, to) - from);
+    element.append(span);
+    start = end;
+  }
+  if (start < to) element.append(start === from ? text : text.slice(start - from));
+}
+
 function appendTextRange(c, fragment, from, to, visible) {
   if (from >= to) return;
-  const { paras, sentences, words } = c.doc;
-  for (let i = upperBound(paras, from, (p) => p.end); i < paras.length && paras[i].start < to; i++) {
-    const { ids, startsChapter } = paras[i];
-    const p = document.createElement('p');
-    if (startsChapter) p.className = 'chapter-start';
-    for (let j = upperBound(ids, from, (id) => sentences[id].end); j < ids.length && sentences[ids[j]].start < to; j++) {
-      const s = sentences[ids[j]];
+  const { blocks, sentences, words, styles } = c.doc;
+  for (let i = upperBound(blocks, from, (block) => block.end); i < blocks.length && blocks[i].start < to; i++) {
+    const block = blocks[i];
+    const first = Math.max(from, block.start), last = Math.min(to, block.end);
+    const p = document.createElement(block.tag ?? 'p');
+    if (block.style) {
+      p.className = 'epub-block';
+      const { before, after, leading, trailing, indent, indentPercent, align } = block.style;
+      applyBookType(p, block.style);
+      p.style.setProperty('--epub-before', before + 'em');
+      p.style.setProperty('--epub-after', after + 'em');
+      p.style.setProperty('--epub-start', leading + 'em');
+      p.style.setProperty('--epub-end', trailing + 'em');
+      p.style.textAlign = align;
+      if (first === block.start) p.style.setProperty('--epub-indent', indentPercent === undefined ? indent + 'em' : indentPercent + '%');
+    } else if (block.startsChapter) p.className = 'chapter-start';
+    for (let j = upperBound(sentences, first, (s) => s.end); j < sentences.length && sentences[j].start < last; j++) {
+      const s = sentences[j];
       const el = document.createElement('span');
       el.className = 's';
       if (visible) el.dataset.s = s.id;
@@ -1073,13 +1117,14 @@ function appendTextRange(c, fragment, from, to, visible) {
         const value = isText ? tok : words[tok];
         const start = offset;
         offset += value.length;
-        if (offset <= from) continue;
-        if (start >= to) break;
-        const text = value.slice(Math.max(0, from - start), to - start);
-        if (isText) { el.append(text); continue; }
+        if (offset <= first) continue;
+        if (start >= last) break;
+        const text = value.slice(Math.max(0, first - start), last - start);
+        const textStart = Math.max(start, first);
+        if (isText) { appendBookText(el, text, textStart, styles); continue; }
         const w = document.createElement('span');
         w.className = c.glosses[tok] ? 'w' : 'w wait';
-        w.textContent = text;
+        appendBookText(w, text, textStart, styles);
         if (visible) {
           w.dataset.w = tok;
           w.dataset.s = s.id;
@@ -1336,7 +1381,7 @@ async function flush(c) {
 }
 
 function load(item) {
-  const doc = parse(item.text, item.images);
+  const doc = parse(item.text, item.images, item.layout);
   const legacyPage = item.page ?? store.get(`page:${item.id}`, 0);
   const oldPage = Number.isSafeInteger(legacyPage) ? Math.max(0, Math.min(legacyPage, doc.legacyPages.length - 1)) : 0;
   const offset = Number.isSafeInteger(item.position) && item.position >= 0 && item.position <= doc.text.length
@@ -1944,10 +1989,10 @@ $('input').addEventListener('keydown', (e) => {
 });
 $('go').onclick = async () => {
   const text = $('input').value.trim(), lang = $('lang').value;
-  const images = epubDraft?.text === text ? epubDraft.images : undefined;
+  const { images, layout } = epubDraft?.text === text ? epubDraft : {};
   $('go').disabled = true;
   // The text is in the database before any translating starts. A text seen before comes back with its translations.
-  try { openDoc(load(await api('POST', '/api/texts', { text, lang, images }))); } catch (e) { composeError(e); } finally { onInput(); }
+  try { openDoc(load(await api('POST', '/api/texts', { text, lang, images, layout }))); } catch (e) { composeError(e); } finally { onInput(); }
 };
 $('new').onclick = showCompose;
 $('addText').onclick = () => {
@@ -1998,6 +2043,146 @@ function epubPath(href, base = '') {
   } catch { return null; }
 }
 
+// Measure publisher typography in an isolated document with no script or network access.
+function epubStyleFrame() {
+  const frame = document.createElement('iframe');
+  frame.style.cssText = 'position:fixed;left:-10000px;top:0;width:720px;height:800px;visibility:hidden';
+  frame.setAttribute('sandbox', 'allow-same-origin');
+  frame.setAttribute('aria-hidden', 'true');
+  frame.tabIndex = -1;
+  frame.srcdoc = '<!doctype html><meta http-equiv="Content-Security-Policy" ' +
+    'content="default-src \'none\'; style-src \'unsafe-inline\'; base-uri \'none\'"><body></body>';
+  const ready = new Promise((resolve) => frame.addEventListener('load', resolve, { once: true }));
+  document.body.append(frame);
+  return { frame, ready };
+}
+
+const EPUB_STYLE_TAGS = new Set(('a article aside b bdi bdo blockquote body br caption cite code dd div dl dt em figcaption figure ' +
+  'footer h1 h2 h3 h4 h5 h6 header i li main ol p pre q s section small span strong sub sup table tbody td th thead tr u ul').split(' '));
+const EPUB_BLOCKS = 'p,h1,h2,h3,h4,h5,h6,blockquote,figcaption,li,pre,dt,dd,td,th,div,section,article,main,aside,header,footer,body';
+
+function measuredEpubStyles(frame, chapter, css) {
+  const doc = frame.contentDocument;
+  const elements = new Map(), measured = new Map();
+  const copyAttributes = (source, target) => {
+    for (const name of ['class', 'id', 'style', 'dir', 'lang', 'role', 'aria-level', 'epub:type']) {
+      if (source.hasAttribute(name)) target.setAttribute(name, source.getAttribute(name));
+    }
+    if (source.hasAttribute('align')) target.style.textAlign = source.getAttribute('align');
+  };
+  const copyChildren = (source, target) => {
+    for (const node of source.childNodes) {
+      if (node.nodeType === Node.TEXT_NODE) target.append(node.data);
+      if (node.nodeType !== Node.ELEMENT_NODE || node.matches('script,style,svg,template')) continue;
+      const el = doc.createElement(EPUB_STYLE_TAGS.has(node.localName) ? node.localName : 'span');
+      copyAttributes(node, el);
+      elements.set(node, el);
+      copyChildren(node, el);
+      target.append(el);
+    }
+  };
+  const style = doc.createElement('style');
+  style.textContent = 'html{font-size:16px}body{margin:0;text-align:justify}p{margin:0 0 .65em}' +
+    'div,section,article{margin:0 0 .65em}blockquote{margin:0.65em 1.5em}figcaption{margin:.45em 0}\n' + css.join('\n');
+  doc.head.querySelector('style')?.remove();
+  doc.head.append(style);
+  const body = doc.createElement('body');
+  for (const attribute of [...doc.documentElement.attributes]) doc.documentElement.removeAttribute(attribute.name);
+  copyAttributes(chapter.documentElement, doc.documentElement);
+  copyAttributes(chapter.body, body);
+  elements.set(chapter.body, body);
+  copyChildren(chapter.body, body);
+  doc.body.replaceWith(body);
+  return (source) => {
+    if (!measured.has(source)) {
+      const target = elements.get(source) ?? body;
+      measured.set(source, frame.contentWindow.getComputedStyle(target));
+    }
+    return measured.get(source);
+  };
+}
+
+const boundedStyle = (n, min, max) => Math.round(Math.max(min, Math.min(max, n)) * 100) / 100;
+const styleSize = (style) => parseFloat(style.fontSize) || 16;
+const styleWeight = (style) => boundedStyle(Number(style.fontWeight) || 400, 100, 900);
+const styleSlant = (style) => style.fontStyle.startsWith('oblique') ? 'oblique' : style.fontStyle === 'italic' ? 'italic' : 'normal';
+const styleDecoration = (style) => ['underline', 'line-through'].filter((v) => style.textDecorationLine.includes(v)).join(' ');
+
+function epubHeading(element) {
+  if (/^h[1-6]$/.test(element.localName)) return element.localName;
+  if (element.getAttribute('role') === 'heading') return 'h' + (element.getAttribute('aria-level')?.match(/^[1-6]$/)?.[0] ?? 2);
+  for (const name of element.classList) {
+    const heading = /(?:^|[-_])(?:heading|title)(?:[-_]?([1-6]))?(?:$|[-_])/i.exec(name);
+    if (heading) return 'h' + (heading[1] ?? 2);
+  }
+}
+
+function epubBlockStyle(block, measured) {
+  const { element } = block;
+  const css = measured(element);
+  const size = styleSize(css);
+  const inEm = (value) => (parseFloat(value) || 0) / size;
+  const quote = element.closest('blockquote');
+  const tag = epubHeading(element) ?? (quote ? 'blockquote' : element.localName === 'figcaption' ? 'figcaption' : 'p');
+  const quoteStyle = quote && quote !== element ? measured(quote) : null;
+  const style = {
+    scale: boundedStyle(size / 16, 0.5, 3.5),
+    weight: styleWeight(css),
+    slant: styleSlant(css),
+    before: block.continued ? 0 : boundedStyle(inEm(css.marginTop), 0, 3),
+    after: block.lineBreak ? 0 : boundedStyle(inEm(css.marginBottom), 0, 3),
+    leading: boundedStyle(inEm(css.marginLeft) + inEm(css.paddingLeft) + inEm(quoteStyle?.marginLeft), 0, 5),
+    trailing: boundedStyle(inEm(css.marginRight) + inEm(css.paddingRight) + inEm(quoteStyle?.marginRight), 0, 5),
+    indent: block.continued ? 0 : boundedStyle(inEm(css.textIndent), -5, 5),
+    align: ['start', 'end', 'left', 'right', 'center', 'justify'].includes(css.textAlign) ? css.textAlign : 'start',
+  };
+  const decoration = styleDecoration(css);
+  if (decoration) style.decoration = decoration;
+  if (!block.continued && css.textIndent.endsWith('%')) style.indentPercent = boundedStyle(parseFloat(css.textIndent), -25, 35);
+  return { tag, style };
+}
+
+function epubInlineStyle(element, block, measured) {
+  const css = measured(element), base = measured(block);
+  const style = {};
+  const scale = boundedStyle(styleSize(css) / styleSize(base), 0.5, 3.5);
+  if (scale !== 1) style.scale = scale;
+  if (styleWeight(css) !== styleWeight(base)) style.weight = styleWeight(css);
+  if (styleSlant(css) !== styleSlant(base)) style.slant = styleSlant(css);
+  const vertical = element.closest('sub,sup')?.localName;
+  if (vertical || ['sub', 'super'].includes(css.verticalAlign)) style.vertical = vertical === 'sup' ? 'super' : vertical || css.verticalAlign;
+  for (let parent = element; parent && parent !== block; parent = parent.parentElement) {
+    const decoration = styleDecoration(measured(parent));
+    if (decoration) { style.decoration = decoration; break; }
+  }
+  return style;
+}
+
+function normalizeEpubText(raw) {
+  const offsets = new Uint32Array(raw.length + 1), lines = [];
+  let from = 0, offset = 0;
+  for (const line of raw.split('\n')) {
+    const words = [];
+    let end = 0, index = offset;
+    for (const word of line.matchAll(/\S+/g)) {
+      if (words.length) {
+        offsets[end + from] = index++;
+        offsets.fill(index, end + from + 1, word.index + from);
+      } else offsets.fill(index, from, word.index + from);
+      for (let i = 0; i < word[0].length; i++) offsets[from + word.index + i] = index++;
+      end = word.index + word[0].length;
+      words.push(word[0]);
+    }
+    offsets.fill(index, from + end, from + line.length + 1);
+    if (words.length) {
+      lines.push(words.join(' '));
+      offset = index + 1;
+    }
+    from += line.length + 1;
+  }
+  return { text: lines.join('\n'), offsets };
+}
+
 async function imageAsset(blob) {
   const src = await new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -2012,7 +2197,7 @@ async function imageAsset(blob) {
   return { src, width: img.naturalWidth, height: img.naturalHeight };
 }
 
-function epubChapter(doc) {
+function epubChapter(doc, measured) {
   const block = 'p,div,h1,h2,h3,h4,h5,h6,li,blockquote,pre,tr,dt,dd,section,article,br';
   const pictures = new Map();
   doc.querySelectorAll('script,style,head,nav,rt').forEach((n) => n.remove());
@@ -2032,32 +2217,41 @@ function epubChapter(doc) {
   }
   doc.body.querySelectorAll(block).forEach((n) => n.after('\n'));
 
-  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_COMMENT);
-  const runs = [], images = [];
-  let length = 0;
+  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_COMMENT | NodeFilter.SHOW_ELEMENT);
+  const runs = [], images = [], blocks = [], spans = [];
+  let length = 0, current, lineBreak = false;
   while (walker.nextNode()) {
     const node = walker.currentNode;
     if (pictures.has(node)) images.push({ ...pictures.get(node), at: length });
-    if (node.nodeType === Node.TEXT_NODE) {
-      runs.push(node.data);
-      length += node.length;
+    if (node.nodeName === 'BR') lineBreak = true;
+    if (node.nodeType !== Node.TEXT_NODE) continue;
+    runs.push(node.data);
+    const content = node.data.trimStart(), text = content.trimEnd();
+    if (text) {
+      const element = node.parentElement;
+      const owner = element.closest(EPUB_BLOCKS);
+      const start = length + node.length - content.length;
+      const end = start + text.length;
+      if (current?.element !== owner || lineBreak) {
+        const continued = lineBreak && current?.element === owner;
+        if (continued) current.lineBreak = true;
+        current = { element: owner, start, end, continued };
+        blocks.push(current);
+      } else current.end = end;
+      const style = epubInlineStyle(element, owner, measured);
+      if (Object.keys(style).length) spans.push({ start, end, style });
+      lineBreak = false;
     }
+    length += node.length;
   }
-  const lines = [];
-  let from = 0, offset = 0, i = 0;
-  // Match the text extractor's whitespace normalization when locating an illustration.
-  for (const line of runs.join('').split('\n')) {
-    const clean = line.replace(/\s+/g, ' ').trim();
-    const end = from + line.length;
-    while (i < images.length && images[i].at <= end) {
-      const picture = images[i++];
-      const prefix = line.slice(0, picture.at - from).replace(/\s+/g, ' ').trimStart();
-      picture.offset = offset + Math.min(prefix.length, clean.length);
-    }
-    if (clean) { lines.push(clean); offset += clean.length + 1; }
-    from = end + 1;
-  }
-  return { text: lines.join('\n'), images };
+  const { text, offsets } = normalizeEpubText(runs.join(''));
+  const locate = ({ start, end }) => ({ start: offsets[start], end: offsets[end] });
+  return {
+    text,
+    images: images.map((picture) => ({ ...picture, offset: offsets[picture.at] })),
+    blocks: blocks.map((block) => ({ ...locate(block), ...epubBlockStyle(block, measured) })),
+    spans: spans.map((span) => ({ ...locate(span), style: span.style })),
+  };
 }
 
 async function readEpub(file) {
@@ -2080,6 +2274,7 @@ async function readEpub(file) {
   ]));
   const types = new Map([...items.values()].map(({ path, type }) => [path, type]));
   const parts = [], assets = [], placements = [], assetIds = new Map();
+  const blocks = [], spans = [], stylesheets = new Map();
   let offset = 0;
   const addPicture = async ({ href, svg, alt, offset: at }, chapterPath) => {
     const embedded = /^data:image\//i.test(href || '');
@@ -2106,26 +2301,45 @@ async function readEpub(file) {
     }
     placements.push({ offset: offset + at, asset: assetIds.get(key), alt });
   };
-  for (const ref of opf.querySelectorAll('spine > itemref')) {
-    const item = items.get(ref.getAttribute('idref'));
-    if (!item?.path) continue;
-    if (EPUB_IMAGE_TYPE.test(item.type)) {
-      await addPicture({ href: '/' + item.path, alt: '', offset: 0 }, item.path);
-      continue;
+  const { frame, ready } = epubStyleFrame();
+  try {
+    await ready;
+    for (const ref of opf.querySelectorAll('spine > itemref')) {
+      const item = items.get(ref.getAttribute('idref'));
+      if (!item?.path) continue;
+      if (EPUB_IMAGE_TYPE.test(item.type)) {
+        await addPicture({ href: '/' + item.path, alt: '', offset: 0 }, item.path);
+        continue;
+      }
+      if (!/html/.test(item.type)) continue;
+      const doc = xml(await read(item.path), 'text/html'); // HTML parsing tolerates sloppy XHTML
+      const css = [];
+      for (const element of doc.querySelectorAll('style,link[rel~="stylesheet"]')) {
+        const media = element.getAttribute('media');
+        if (media && !frame.contentWindow.matchMedia(media).matches) continue;
+        if (element.localName === 'style') css.push(element.textContent);
+        else {
+          const path = epubPath(element.getAttribute('href'), item.path);
+          if (!path) continue;
+          if (!stylesheets.has(path)) stylesheets.set(path, await read(path).catch(() => ''));
+          css.push(stylesheets.get(path));
+        }
+      }
+      const chapter = epubChapter(doc, measuredEpubStyles(frame, doc, css));
+      for (const picture of chapter.images) await addPicture(picture, item.path);
+      if (chapter.text) {
+        parts.push(chapter.text);
+        for (const block of chapter.blocks) blocks.push({ ...block, start: offset + block.start, end: offset + block.end });
+        for (const span of chapter.spans) spans.push({ ...span, start: offset + span.start, end: offset + span.end });
+        // parse joins neighboring paragraphs with one newline, including across chapters.
+        offset += chapter.text.length + 1;
+      }
     }
-    if (!/html/.test(item.type)) continue;
-    const doc = xml(await read(item.path), 'text/html'); // HTML parsing tolerates sloppy XHTML
-    const chapter = epubChapter(doc);
-    for (const picture of chapter.images) await addPicture(picture, item.path);
-    if (chapter.text) {
-      parts.push(chapter.text);
-      // parse joins neighboring paragraphs with one newline, including across chapters.
-      offset += chapter.text.length + 1;
-    }
-  }
+  } finally { frame.remove(); }
   if (!parts.length) throw new Error('No readable text was found in this EPUB.');
   for (const picture of placements) picture.offset = Math.min(picture.offset, offset - 1);
-  return { text: parts.join(`\n${PAGE_BREAK}\n`), images: placements.length ? { assets, placements } : undefined };
+  return { text: parts.join(`\n${PAGE_BREAK}\n`), images: placements.length ? { assets, placements } : undefined,
+    layout: { blocks, spans } };
 }
 
 async function openEpub(file) {
