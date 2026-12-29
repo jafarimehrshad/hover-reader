@@ -24,8 +24,16 @@ const isIpa = (v) => isObject(v) && Object.entries(v).every(([k, ipa]) => k.leng
 const isData = (b) => isObject(b) && (b.groups === undefined || Array.isArray(b.groups))
   && (b.sents === undefined || isObject(b.sents)) && (b.by === undefined || isObject(b.by)) && (b.ctxSay === undefined || isObject(b.ctxSay))
   && (b.page === undefined || (Number.isSafeInteger(b.page) && b.page >= 0))
-  && (b.position === undefined || (Number.isSafeInteger(b.position) && b.position >= 0));
+  && (b.position === undefined || (Number.isSafeInteger(b.position) && b.position >= 0))
+  && (b.positionImage === undefined || (Number.isSafeInteger(b.positionImage) && b.positionImage >= -1));
 const isText = (b) => isObject(b) && isLang(b.lang) && typeof b.text === 'string' && b.text.length > 0;
+const isImageSize = (n) => Number.isSafeInteger(n) && n > 0;
+const isBookImages = (images, length) => isObject(images) && Array.isArray(images.assets) && Array.isArray(images.placements)
+  && images.assets.every((asset) => isObject(asset) && isImageSize(asset.width) && isImageSize(asset.height)
+    && typeof asset.src === 'string' && /^data:image\/(?:jpeg|png|gif|webp|avif|bmp|svg\+xml);base64,[A-Za-z0-9+/]+={0,2}$/.test(asset.src))
+  && images.placements.every((image) => isObject(image) && Number.isSafeInteger(image.offset)
+    && image.offset >= 0 && image.offset <= length && Number.isSafeInteger(image.asset)
+    && image.asset >= 0 && image.asset < images.assets.length && typeof image.alt === 'string');
 const isWord = (b) => isObject(b) && isLang(b.lang) && str(b.word, 200) && b.word.trim().length > 0
   && (b.meaning === undefined || str(b.meaning, 500)) && (b.context === undefined || str(b.context, 2000))
   && (b.textId === undefined || b.textId === null || Number.isSafeInteger(b.textId));
@@ -34,7 +42,8 @@ const isReview = (b) => isObject(b) && typeof b.meaningOk === 'boolean' && typeo
 // Answered with JSON. `run` gets (body, id); null or false means it is not there (`gone` says what).
 const dbRoutes = {
   'GET /api/texts': { run: () => db.listTexts() },
-  'POST /api/texts': { valid: isText, run: (b) => db.findOrAddText(b) },
+  'POST /api/texts': { valid: (b) => isText(b) && (b.images === undefined || isBookImages(b.images, b.text.length)),
+    run: (b) => db.findOrAddText(b) },
   'GET /api/texts/:id': { run: (_, id) => db.openText(id) },
   'PUT /api/texts/:id': { valid: isData, run: (b, id) => db.saveText(id, b) },
   'DELETE /api/texts/:id': { run: (_, id) => db.removeText(id) },
