@@ -37,7 +37,8 @@ Everything you read is saved on your computer with its translations. Rereading r
 ![The start page: a box to paste a text, a language menu and the list of saved texts](docs/images/start.png)
 
 Open an EPUB or paste text to read on two facing pages on wide screens or one page on a smaller screen.
-Embedded EPUB illustrations appear alongside the text and are saved with the book. AI requests use only the extracted text.
+EPUB headings, paragraph spacing, indentation, emphasis, and embedded illustrations are saved with the book.
+AI requests use only the extracted text. Reimport a previously saved EPUB to add its formatting.
 Turn pages with the arrow keys, the on-screen buttons, or a swipe. Click or tap the page number to open the reader toolbars.
 The contents sidebar lets you jump to chapters or search within a text. Hover Reader remembers where you left off.
 
