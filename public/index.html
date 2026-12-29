@@ -1216,6 +1216,10 @@ function layoutReader() {
   if (c.layout?.width === width && c.layout.height === height && c.layout.leaves === leaves) return;
   const layout = c.layout = { width, height, leaves, spread: null };
   $('pageMeasure').style.width = `${width}px`;
+  if (c.sliderProgress === 1000) {
+    displaySpread(c, makeSpread(c, layout, c.doc.readingText.length, -1), c.sliderProgress);
+    return;
+  }
   layout.spread = makeSpread(c, layout, c.position, 1);
   renderSpread(c);
 }
@@ -1266,7 +1270,7 @@ function jumpTo(position, sliderProgress) {
 function jumpWithSlider(slider) {
   const { readingText: text, breaks } = cur.doc;
   const progress = Number(slider.value);
-  const target = Math.round(text.length * progress / 1000);
+  const target = Math.floor(text.length * progress / 1000);
   const position = target >= text.length ? text.length : breaks[upperBound(breaks, target) - 1] ?? 0;
   jumpTo(position, progress);
 }
@@ -1406,6 +1410,7 @@ function renderBookshelf() {
 }
 
 function openDoc(c) {
+  epubDraft = null;
   composeError(null);
   showReader(c);
   if (missingSentences(c).length || missingIpa(c).length) run(c);
@@ -1925,7 +1930,7 @@ $('pNext').onclick = () => { drill.i++; nextCard(); };
 
 let countTimer;
 function onInput() {
-  $('go').disabled = !/\p{L}/u.test($('input').value);
+  $('go').disabled = $('openEpub').disabled || !/\p{L}/u.test($('input').value);
   clearTimeout(countTimer);
   countTimer = setTimeout(() => { // counting a whole book on every keystroke would lag
     const n = countWords($('input').value);
@@ -2127,12 +2132,17 @@ async function openEpub(file) {
   if (!file || $('openEpub').disabled) return;
   composeError(null);
   $('openEpub').disabled = true;
+  $('go').disabled = true;
   try {
-    epubDraft = await readEpub(file);
-    $('input').value = epubDraft.text;
-    onInput();
+    const draft = await readEpub(file);
+    if ($('compose').hidden) return;
+    epubDraft = draft;
+    $('input').value = draft.text;
     $('input').scrollTop = 0;
-  } catch (e) { composeError(e); } finally { $('openEpub').disabled = false; }
+  } catch (e) { composeError(e); } finally {
+    $('openEpub').disabled = false;
+    onInput();
+  }
 }
 $('openEpub').onclick = () => $('epubFile').click();
 $('epubFile').onchange = () => { openEpub($('epubFile').files[0]); $('epubFile').value = ''; };
