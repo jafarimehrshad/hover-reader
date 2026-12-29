@@ -25,6 +25,10 @@ db.exec(`
     word TEXT PRIMARY KEY,
     ipa  TEXT NOT NULL
   ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS epub_images (
+    text_id INTEGER PRIMARY KEY REFERENCES texts(id) ON DELETE CASCADE,
+    data    TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS words (           -- words and phrases saved for practice
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     key        TEXT NOT NULL,                  -- lowercased, to find it again
@@ -54,6 +58,8 @@ const sql = {
   open: db.prepare('UPDATE texts SET opened_at = ? WHERE id = ?'),
   save: db.prepare('UPDATE texts SET data = ? WHERE id = ?'),
   remove: db.prepare('DELETE FROM texts WHERE id = ?'),
+  getImages: db.prepare('SELECT data FROM epub_images WHERE text_id = ?'),
+  putImages: db.prepare('INSERT INTO epub_images (text_id, data) VALUES (?, ?) ON CONFLICT (text_id) DO UPDATE SET data = excluded.data'),
   // On a duplicate, keep whichever copy holds more translations.
   importText: db.prepare(`INSERT INTO texts (hash, lang, text, data, created_at, opened_at) VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT (hash, lang) DO UPDATE SET data = excluded.data WHERE length(excluded.data) > length(texts.data)`),
@@ -72,8 +78,8 @@ const sql = {
 // their ids, so they are left out of the hash: a book loaded again with them keeps its translations.
 const hash = (text) => createHash('sha256').update(text.replace(/\n\f\n/g, '\n\n')).digest('hex');
 // by: sentence id -> the model that translated it
-const pickData = ({ groups = [], sents = {}, by = {}, ctxSay = {}, page = 0, position }) =>
-  JSON.stringify({ groups, sents, by, ctxSay, page, position });
+const pickData = ({ groups = [], sents = {}, by = {}, ctxSay = {}, page = 0, position, positionImage }) =>
+  JSON.stringify({ groups, sents, by, ctxSay, page, position, positionImage });
 
 function transaction(fn) {
   db.exec('BEGIN');
@@ -94,13 +100,18 @@ export function openText(id) {
   if (!row) return null;
   sql.open.run(Date.now(), id);
   const { data, ...rest } = row;
-  return { ...rest, ...JSON.parse(data) };
+  const images = sql.getImages.get(id);
+  return { ...rest, ...JSON.parse(data), ...(images && { images: JSON.parse(images.data) }) };
 }
 
-export function findOrAddText({ text, lang }) {
-  const h = hash(text), now = Date.now(), found = sql.find.get(h, lang);
-  if (found && text.includes('\f') && found.text !== text) sql.setText.run(text, found.id); // now with pages
-  return openText(found ? found.id : sql.insert.run(h, lang, text, now, now).lastInsertRowid);
+export function findOrAddText({ text, lang, images }) {
+  return transaction(() => {
+    const h = hash(text), now = Date.now(), found = sql.find.get(h, lang);
+    if (found && text.includes('\f') && found.text !== text) sql.setText.run(text, found.id); // now with pages
+    const id = found ? found.id : sql.insert.run(h, lang, text, now, now).lastInsertRowid;
+    if (images) sql.putImages.run(id, JSON.stringify(images));
+    return openText(id);
+  });
 }
 
 // Texts saved with page breaks before they were left out of the hash: rehash them, and fold each into an

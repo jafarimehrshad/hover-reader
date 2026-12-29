@@ -115,6 +115,8 @@
   .leaf-body p, #pageMeasure p { margin: 0 0 .6em; }
   .leaf-body .chapter-start:not(:first-child), #pageMeasure .chapter-start:not(:first-child) { margin-top: .75em; }
   .leaf-body p:last-child, #pageMeasure p:last-child { margin-bottom: 0; }
+  .book-image { display: block; margin-inline: auto; }
+  .book-image:not(:last-child) { margin-bottom: .6em; }
   #text.single > .leaf { grid-column: 1 / -1; justify-self: center; width: calc((100% - var(--column-gap)) / var(--leaves)); }
   #pageProbe { position: absolute; inset: 0 auto auto 0; width: 0; height: 0; overflow: hidden; visibility: hidden; }
   .reader-footer { grid-row: 4; position: relative; padding-bottom: env(safe-area-inset-bottom); }
@@ -454,7 +456,7 @@ const PARALLEL = 3;
 const CONTEXT_CHARS = 1500; // surrounding text sent with each chunk
 const SAVE_EVERY = 1500;    // ms between writes while translations stream in
 const LEGACY_PAGE_WORDS = 350; // used to find the passage for an older saved page number
-const PAGE_BREAK = '\f';    // between chapters of a book, see epubText
+const PAGE_BREAK = '\f';    // between chapters of a book, see readEpub
 
 // Texts, translations and pronunciations live in the server's database.
 async function api(method, path, body) {
@@ -506,7 +508,7 @@ function splitLong(sentence) {
   return out;
 }
 
-function parse(raw) {
+function parse(raw, bookImages) {
   const text = raw.replace(/\r\n?/g, '\n').replace(/[ \t ]+/g, ' ').trim()
     // Text copied from a PDF breaks lines mid-sentence: join those back together.
     .replace(/([^\s.!?:;"”])\n(?=\p{Ll})/gu, '$1 ');
@@ -550,6 +552,25 @@ function parse(raw) {
   if (!text.includes(PAGE_BREAK) || !doc.legacyPages.length) doc.legacyPages = [0];
   doc.text = paragraphs.join('\n');
   doc.breaks = Array.from(doc.text.matchAll(/\s+(?=\S)/gu), (match) => match.index + match[0].length);
+  doc.images = (bookImages?.placements ?? []).map(({ offset, asset, alt }) =>
+    ({ ...bookImages.assets[asset], offset: Math.min(offset, doc.text.length), alt }))
+    .sort((a, b) => a.offset - b.offset);
+  // The page fitter gets one position per picture, including consecutive and end-of-book pictures.
+  // Text, sentence IDs and word IDs stay in their original coordinates.
+  if (doc.images.length) {
+    const runs = [];
+    let from = 0;
+    for (const [i, image] of doc.images.entries()) {
+      image.start = image.offset + i;
+      runs.push(doc.text.slice(from, image.offset), '\ufffc');
+      from = image.offset;
+    }
+    doc.readingText = runs.join('') + doc.text.slice(from);
+    doc.breaks = [...new Set([
+      ...doc.breaks.map((offset) => displayPosition(doc, offset)),
+      ...doc.images.flatMap(({ start }) => [start, start + 1]),
+    ])].filter((offset) => offset > 0 && offset < doc.readingText.length).sort((a, b) => a - b);
+  } else doc.readingText = doc.text;
   return doc;
 }
 
@@ -786,7 +807,7 @@ async function run(c) {
       if (!queue.length) break;
       const worker = async () => {
         while (queue.length) {
-          const from = upperBound(c.doc.sentences, c.position, (s) => s.end);
+          const from = upperBound(c.doc.sentences, textPosition(c.doc, c.position), (s) => s.end);
           const next = Math.max(0, queue.findIndex((chunk) => chunk.at(-1).id >= from));
           await translateChunk(c, queue.splice(next, 1)[0], ctl.signal, engine);
           save(c); // so a long text survives closing the tab
@@ -875,19 +896,24 @@ function setSidebarTab(name) {
   if (!$('readerSidebar').hidden) renderSections();
 }
 
+function bookmarkKey({ doc, position }) {
+  const offset = textPosition(doc, position);
+  const image = imageAt(doc, position);
+  return image === -1 ? offset : offset + ':' + image;
+}
+
 function toggleBookmark() {
-  const { id, position } = cur;
+  const { id } = cur;
+  const key = bookmarkKey(cur);
   const marks = readerBookmarks[id] || [];
-  readerBookmarks[id] = marks.includes(position)
-    ? marks.filter((offset) => offset !== position)
-    : [...marks, position].sort((a, b) => a - b);
+  readerBookmarks[id] = marks.includes(key) ? marks.filter((mark) => mark !== key) : [...marks, key];
   store.set('readerBookmarks', readerBookmarks);
   showBookmark();
   if (!$('readerSidebar').hidden && sidebarTab === 'bookmarks') renderSections();
 }
 
 function showBookmark() {
-  const saved = (readerBookmarks[cur.id] || []).includes(cur.position);
+  const saved = (readerBookmarks[cur.id] || []).includes(bookmarkKey(cur));
   $('bookmark').setAttribute('aria-pressed', String(saved));
   $('bookmark').title = saved ? 'Remove bookmark' : 'Bookmark this page';
 }
@@ -914,18 +940,23 @@ function renderSections() {
     const pattern = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     for (const hit of doc.text.matchAll(new RegExp(pattern, 'giu'))) {
       const { index } = hit;
-      rows.push([index, doc.text.slice(Math.max(0, index - 28), index + hit[0].length + 38).trim()]);
+      rows.push([displayPosition(doc, index), doc.text.slice(Math.max(0, index - 28), index + hit[0].length + 38).trim()]);
       if (rows.length === 60) break;
     }
   } else if (sidebarTab === 'bookmarks') {
-    for (const offset of readerBookmarks[cur.id] || []) {
-      if (offset >= doc.text.length) continue;
-      rows.push([offset, doc.text.slice(offset, offset + 75).trim()]);
+    for (const key of readerBookmarks[cur.id] || []) {
+      const [offset, image] = String(key).split(':').map(Number);
+      if (offset > doc.text.length) continue;
+      const position = displayPosition(doc, offset, image);
+      if (position >= doc.readingText.length) continue;
+      const picture = doc.images[imageAt(doc, position)];
+      rows.push([position, picture ? picture.alt || 'Illustration' : doc.text.slice(offset, offset + 75).trim()]);
     }
+    rows.sort(([a], [b]) => a - b);
   } else {
     for (const para of doc.paras.filter((p) => p.startsChapter)) {
       const label = doc.text.slice(para.start, para.end).trim();
-      rows.push([para.start, label.length <= 72 ? label : `Section ${rows.length + 1}`]);
+      rows.push([displayPosition(doc, para.start), label.length <= 72 ? label : `Section ${rows.length + 1}`]);
     }
   }
   const list = $('sectionList');
@@ -1009,10 +1040,24 @@ function upperBound(entries, offset, valueOf = (entry) => entry) {
   return low;
 }
 
-// The probe and the visible pages use the same markup, so browser line wrapping sets page breaks.
-function renderRange(c, from, to, visible = false) {
+function textPosition(doc, position) {
+  return position - upperBound(doc.images, position - 1, (image) => image.start);
+}
+
+function displayPosition(doc, offset, imageIndex) {
+  const image = doc.images[imageIndex];
+  if (image?.offset === offset) return image.start;
+  return offset + upperBound(doc.images, offset, (image) => image.offset);
+}
+
+function imageAt(doc, position) {
+  const index = upperBound(doc.images, position, (image) => image.start) - 1;
+  return doc.images[index]?.start === position ? index : -1;
+}
+
+function appendTextRange(c, fragment, from, to, visible) {
+  if (from >= to) return;
   const { paras, sentences, words } = c.doc;
-  const fragment = document.createDocumentFragment();
   for (let i = upperBound(paras, from, (p) => p.end); i < paras.length && paras[i].start < to; i++) {
     const { ids, startsChapter } = paras[i];
     const p = document.createElement('p');
@@ -1047,6 +1092,30 @@ function renderRange(c, from, to, visible = false) {
     }
     fragment.append(p);
   }
+}
+
+function renderRange(c, from, to, visible = false) {
+  const { doc, layout } = c;
+  const fragment = document.createDocumentFragment();
+  let offset = textPosition(doc, from);
+  for (let i = upperBound(doc.images, from - 1, (image) => image.start); i < doc.images.length; i++) {
+    const image = doc.images[i];
+    if (image.start >= to) break;
+    appendTextRange(c, fragment, offset, image.offset, visible);
+    const el = document.createElement(visible ? 'img' : 'div');
+    el.className = 'book-image';
+    const width = Math.min(image.width, layout.width, layout.height * (image.width / image.height));
+    el.style.width = width + 'px';
+    el.style.height = width * (image.height / image.width) + 'px';
+    if (visible) {
+      el.src = image.src;
+      el.alt = image.alt;
+      el.draggable = false;
+    }
+    fragment.append(el);
+    offset = image.offset;
+  }
+  appendTextRange(c, fragment, offset, textPosition(doc, to), visible);
   return fragment;
 }
 
@@ -1067,7 +1136,7 @@ function furthestFit(count, at, fits) {
 }
 
 function fitPage(c, layout, edge, direction) {
-  const { breaks, text } = c.doc;
+  const { breaks, readingText: text } = c.doc;
   const forward = direction === 1;
   const limit = forward ? text.length : 0;
   const first = forward ? upperBound(breaks, edge) : upperBound(breaks, edge - 1) - 1;
@@ -1096,7 +1165,7 @@ function fitPage(c, layout, edge, direction) {
 
 function makeSpread(c, layout, edge, direction) {
   const ranges = [];
-  const limit = direction === 1 ? c.doc.text.length : 0;
+  const limit = direction === 1 ? c.doc.readingText.length : 0;
   for (let i = 0; i < layout.leaves && edge !== limit; i++) {
     const otherEdge = fitPage(c, layout, edge, direction);
     ranges.push(direction === 1 ? [edge, otherEdge] : [otherEdge, edge]);
@@ -1109,7 +1178,7 @@ function makeSpread(c, layout, edge, direction) {
 
 function renderSpread(c) {
   const { ranges, start, end } = c.layout.spread;
-  const length = c.doc.text.length;
+  const length = c.doc.readingText.length;
   hideTip();
   stopSpeaking();
   c.els.clear();
@@ -1123,15 +1192,19 @@ function renderSpread(c) {
   const readout = `${current} / ${total}`;
   const progress = start && end === length ? 1000 : length ? Math.round(1000 * start / length) : 0;
   for (const id of ['readingProgress', 'showTools', 'mobileReadout']) $(id).textContent = readout;
-  for (const id of ['readingPosition', 'mobilePosition']) {
-    $(id).value = progress;
-    $(id).setAttribute('aria-valuetext', `${Math.floor(progress / 10)}% through text`);
-  }
+  showReadingPosition(c.sliderProgress ?? progress);
   for (const id of ['prev', 'mobilePrev', 'jumpStart']) $(id).disabled = start === 0;
   for (const id of ['next', 'mobileNext', 'jumpEnd']) $(id).disabled = end === length;
   markSaved(c);
   showBookmark();
   markCurrentSection();
+}
+
+function showReadingPosition(progress) {
+  for (const id of ['readingPosition', 'mobilePosition']) {
+    $(id).value = progress;
+    $(id).setAttribute('aria-valuetext', `${Math.floor(progress / 10)}% through text`);
+  }
 }
 
 function layoutReader() {
@@ -1143,6 +1216,10 @@ function layoutReader() {
   if (c.layout?.width === width && c.layout.height === height && c.layout.leaves === leaves) return;
   const layout = c.layout = { width, height, leaves, spread: null };
   $('pageMeasure').style.width = `${width}px`;
+  if (c.sliderProgress === 1000) {
+    displaySpread(c, makeSpread(c, layout, c.doc.readingText.length, -1), c.sliderProgress);
+    return;
+  }
   layout.spread = makeSpread(c, layout, c.position, 1);
   renderSpread(c);
 }
@@ -1154,7 +1231,7 @@ function turnPage(direction) {
   const { spread } = layout;
   const forward = direction === 1;
   const edge = forward ? spread.end : spread.start;
-  if (edge === (forward ? c.doc.text.length : 0)) return false;
+  if (edge === (forward ? c.doc.readingText.length : 0)) return false;
   const link = forward ? 'next' : 'previous';
   const back = forward ? 'previous' : 'next';
   const turned = spread[link] ??= makeSpread(c, layout, edge, direction);
@@ -1163,28 +1240,39 @@ function turnPage(direction) {
   return true;
 }
 
-function displaySpread(c, spread) {
+function displaySpread(c, spread, sliderProgress) {
   c.layout.spread = spread;
   c.position = spread.start;
-  c.page = upperBound(c.doc.legacyPages, c.position) - 1;
+  c.page = upperBound(c.doc.legacyPages, textPosition(c.doc, c.position)) - 1;
+  // Keep the thumb at the selected value when the page starts at a nearby word.
+  c.sliderProgress = sliderProgress;
   renderSpread(c);
-  save(c, true);
+  if (sliderProgress === undefined) save(c, true);
   scrollTo(0, 0);
 }
 
-function jumpTo(position) {
+function jumpTo(position, sliderProgress) {
   layoutReader();
   const c = cur;
-  if (!c?.layout || !c.doc.text.length || position === c.position) return;
-  const atEnd = position >= c.doc.text.length;
-  displaySpread(c, makeSpread(c, c.layout, atEnd ? c.doc.text.length : position, atEnd ? -1 : 1));
+  if (!c?.layout || !c.doc.readingText.length) return;
+  const length = c.doc.readingText.length;
+  const atEnd = position >= length;
+  if (position === c.position || (sliderProgress !== undefined && atEnd && c.layout.spread.end === length)) {
+    if (sliderProgress !== undefined) {
+      c.sliderProgress = sliderProgress;
+      showReadingPosition(sliderProgress);
+    }
+    return;
+  }
+  displaySpread(c, makeSpread(c, c.layout, atEnd ? length : position, atEnd ? -1 : 1), sliderProgress);
 }
 
 function jumpWithSlider(slider) {
-  const { text, breaks } = cur.doc;
-  const target = Math.round(text.length * Number(slider.value) / 1000);
+  const { readingText: text, breaks } = cur.doc;
+  const progress = Number(slider.value);
+  const target = Math.floor(text.length * progress / 1000);
   const position = target >= text.length ? text.length : breaks[upperBound(breaks, target) - 1] ?? 0;
-  jumpTo(position);
+  jumpTo(position, progress);
 }
 
 new ResizeObserver(layoutReader).observe($('leftPage'));
@@ -1205,6 +1293,7 @@ function showCompose() {
   showTextImport(false);
   renderRecent();
   $('input').value = '';
+  epubDraft = null;
   onInput();
   $('addText').focus();
 }
@@ -1230,7 +1319,8 @@ async function flush(c) {
     const groups = [...new Set(Object.values(c.glosses))].filter((g) => g.ids.length).map((g) => [g.ids, g.t]);
     const was = c.unsaved;
     try {
-      await api('PUT', `/api/texts/${c.id}`, { groups, sents: c.sents, by: c.by, ctxSay: c.ctxSay, page: c.page, position: c.position });
+      await api('PUT', '/api/texts/' + c.id, { groups, sents: c.sents, by: c.by, ctxSay: c.ctxSay, page: c.page,
+        position: textPosition(c.doc, c.position), positionImage: c.doc.images.length ? imageAt(c.doc, c.position) : undefined });
       c.unsaved = null;
     } catch (e) {
       c.unsaved = e.message;
@@ -1246,12 +1336,14 @@ async function flush(c) {
 }
 
 function load(item) {
-  const doc = parse(item.text);
+  const doc = parse(item.text, item.images);
   const legacyPage = item.page ?? store.get(`page:${item.id}`, 0);
   const oldPage = Number.isSafeInteger(legacyPage) ? Math.max(0, Math.min(legacyPage, doc.legacyPages.length - 1)) : 0;
-  const position = Number.isSafeInteger(item.position) && item.position >= 0 && item.position < doc.text.length
+  const offset = Number.isSafeInteger(item.position) && item.position >= 0 && item.position <= doc.text.length
     ? item.position : doc.legacyPages[oldPage];
-  const page = upperBound(doc.legacyPages, position) - 1;
+  const candidate = offset === 0 && item.positionImage === undefined ? 0 : displayPosition(doc, offset, item.positionImage);
+  const position = candidate < doc.readingText.length ? candidate : displayPosition(doc, doc.legacyPages[oldPage]);
+  const page = upperBound(doc.legacyPages, textPosition(doc, position)) - 1;
   const c = { id: item.id, lang: item.lang, doc, page, position, els: new Map(), glosses: {}, sents: item.sents || {}, by: item.by || {}, ctxSay: item.ctxSay || {}, ready: 0, unsaved: null };
   for (const [ids, t] of item.groups || []) { const g = { ids, t }; for (const id of ids) { if (!c.glosses[id]) c.ready++; c.glosses[id] = g; } }
   return c;
@@ -1318,6 +1410,7 @@ function renderBookshelf() {
 }
 
 function openDoc(c) {
+  epubDraft = null;
   composeError(null);
   showReader(c);
   if (missingSentences(c).length || missingIpa(c).length) run(c);
@@ -1527,11 +1620,14 @@ $('sectionList').onclick = (e) => {
 $('readerView').onclick = $('mobileLayout').onclick = () => openReaderSettings('font');
 $('mobileColor').onclick = () => openReaderSettings('mode');
 $('mobileProgress').onclick = () => { hideTip(); $('readerNavigation').showModal(); };
-$('readingPosition').onchange = $('mobilePosition').onchange = (e) => jumpWithSlider(e.target);
+for (const id of ['readingPosition', 'mobilePosition']) {
+  $(id).oninput = (e) => { if (cur) jumpWithSlider(e.currentTarget); };
+  $(id).onchange = () => { if (cur) save(cur, true); };
+}
 $('prev').onclick = $('mobilePrev').onclick = () => turnPage(-1);
 $('next').onclick = $('mobileNext').onclick = () => turnPage(1);
 $('jumpStart').onclick = () => jumpTo(0);
-$('jumpEnd').onclick = () => jumpTo(cur.doc.text.length);
+$('jumpEnd').onclick = () => jumpTo(cur.doc.readingText.length);
 addEventListener('scroll', () => { if (active?.pinned) refreshTip(); else if (active) hideTip(); }, { passive: true });
 addEventListener('resize', hideTip);
 
@@ -1834,22 +1930,24 @@ $('pNext').onclick = () => { drill.i++; nextCard(); };
 
 let countTimer;
 function onInput() {
-  $('go').disabled = !/\p{L}/u.test($('input').value);
+  $('go').disabled = $('openEpub').disabled || !/\p{L}/u.test($('input').value);
   clearTimeout(countTimer);
   countTimer = setTimeout(() => { // counting a whole book on every keystroke would lag
     const n = countWords($('input').value);
     $('count').textContent = n ? `${n.toLocaleString('en')} ${n === 1 ? 'word' : 'words'}` : '';
   }, 150);
 }
+let epubDraft = null;
 $('input').addEventListener('input', onInput);
 $('input').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !$('go').disabled) $('go').click();
 });
 $('go').onclick = async () => {
   const text = $('input').value.trim(), lang = $('lang').value;
+  const images = epubDraft?.text === text ? epubDraft.images : undefined;
   $('go').disabled = true;
   // The text is in the database before any translating starts. A text seen before comes back with its translations.
-  try { openDoc(load(await api('POST', '/api/texts', { text, lang }))); } catch (e) { composeError(e); } finally { onInput(); }
+  try { openDoc(load(await api('POST', '/api/texts', { text, lang, images }))); } catch (e) { composeError(e); } finally { onInput(); }
 };
 $('new').onclick = showCompose;
 $('addText').onclick = () => {
@@ -1878,53 +1976,173 @@ async function unzip(buf) {
     files.set(name, async () => {
       const start = local + 30 + v.getUint16(local + 26, true) + v.getUint16(local + 28, true);
       const data = new Uint8Array(buf, start, size);
-      if (method === 0) return dec.decode(data);
+      if (method === 0) return data;
       if (method !== 8) throw new Error('This EPUB uses an unsupported compression.');
-      return new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).text();
+      return new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer();
     });
     p += 46 + nameLen + extra + comment;
   }
   return files;
 }
 
-async function epubText(file) {
-  const files = await unzip(await file.arrayBuffer());
-  const read = (name) => {
-    const f = files.get(name) || files.get(decodeURIComponent(name));
-    if (!f) throw new Error(`The EPUB is missing ${name}.`);
-    return f();
+const EPUB_ORIGIN = 'https://epub.invalid';
+const IMAGE_TYPES = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif',
+  webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp', svg: 'image/svg+xml' };
+const EPUB_IMAGE_TYPE = /^image\/(?:jpeg|png|gif|webp|avif|bmp|svg\+xml)$/i;
+
+function epubPath(href, base = '') {
+  if (!href) return null;
+  try {
+    const url = new URL(href, EPUB_ORIGIN + '/' + base);
+    return url.origin === EPUB_ORIGIN ? url.pathname.slice(1) : null;
+  } catch { return null; }
+}
+
+async function imageAsset(blob) {
+  const src = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+  const img = new Image();
+  img.src = src;
+  await img.decode();
+  if (!img.naturalWidth || !img.naturalHeight) throw new Error('Empty picture');
+  return { src, width: img.naturalWidth, height: img.naturalHeight };
+}
+
+function epubChapter(doc) {
+  const block = 'p,div,h1,h2,h3,h4,h5,h6,li,blockquote,pre,tr,dt,dd,section,article,br';
+  const pictures = new Map();
+  doc.querySelectorAll('script,style,head,nav,rt').forEach((n) => n.remove());
+  for (const element of doc.body.querySelectorAll('img,svg')) {
+    if (element.parentElement.closest('svg')) continue;
+    const marker = doc.createComment('');
+    if (element.localName === 'img') {
+      pictures.set(marker, { href: element.getAttribute('src'), alt: element.getAttribute('alt') || '' });
+    } else {
+      // EPUB covers commonly wrap a bitmap in an SVG image element.
+      const bitmap = element.querySelector('image');
+      const href = bitmap?.getAttribute('href') || bitmap?.getAttribute('xlink:href');
+      const alt = element.getAttribute('aria-label') || element.querySelector('title')?.textContent || '';
+      pictures.set(marker, href ? { href, alt } : { svg: new XMLSerializer().serializeToString(element), alt });
+    }
+    element.replaceWith(marker);
+  }
+  doc.body.querySelectorAll(block).forEach((n) => n.after('\n'));
+
+  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_COMMENT);
+  const runs = [], images = [];
+  let length = 0;
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (pictures.has(node)) images.push({ ...pictures.get(node), at: length });
+    if (node.nodeType === Node.TEXT_NODE) {
+      runs.push(node.data);
+      length += node.length;
+    }
+  }
+  const lines = [];
+  let from = 0, offset = 0, i = 0;
+  // Match the text extractor's whitespace normalization when locating an illustration.
+  for (const line of runs.join('').split('\n')) {
+    const clean = line.replace(/\s+/g, ' ').trim();
+    const end = from + line.length;
+    while (i < images.length && images[i].at <= end) {
+      const picture = images[i++];
+      const prefix = line.slice(0, picture.at - from).replace(/\s+/g, ' ').trimStart();
+      picture.offset = offset + Math.min(prefix.length, clean.length);
+    }
+    if (clean) { lines.push(clean); offset += clean.length + 1; }
+    from = end + 1;
+  }
+  return { text: lines.join('\n'), images };
+}
+
+async function readEpub(file) {
+  const files = await unzip(await file.arrayBuffer()), decoder = new TextDecoder();
+  const entry = (name) => {
+    if (files.has(name)) return files.get(name);
+    try { return files.get(decodeURIComponent(name)); } catch { return undefined; }
+  };
+  const read = async (name) => {
+    const get = entry(name);
+    if (!get) throw new Error(`The EPUB is missing ${name}.`);
+    return decoder.decode(await get());
   };
   const xml = (t, type = 'application/xml') => new DOMParser().parseFromString(t, type);
   const opfPath = xml(await read('META-INF/container.xml')).querySelector('rootfile')?.getAttribute('full-path');
   if (!opfPath) throw new Error('This file is not a valid EPUB.');
-  const base = opfPath.includes('/') ? opfPath.slice(0, opfPath.lastIndexOf('/') + 1) : '';
   const opf = xml(await read(opfPath));
-  const items = new Map([...opf.querySelectorAll('manifest > item')].map((i) => [i.getAttribute('id'), i]));
-  const block = 'p,div,h1,h2,h3,h4,h5,h6,li,blockquote,pre,tr,dt,dd,section,article,br';
-  const parts = [];
+  const items = new Map([...opf.querySelectorAll('manifest > item')].map((i) => [
+    i.getAttribute('id'), { path: epubPath(i.getAttribute('href'), opfPath), type: i.getAttribute('media-type') || '' },
+  ]));
+  const types = new Map([...items.values()].map(({ path, type }) => [path, type]));
+  const parts = [], assets = [], placements = [], assetIds = new Map();
+  let offset = 0;
+  const addPicture = async ({ href, svg, alt, offset: at }, chapterPath) => {
+    const embedded = /^data:image\//i.test(href || '');
+    const path = embedded ? href : epubPath(href, chapterPath);
+    if (!path && !svg) return;
+    const key = svg || path;
+    if (!assetIds.has(key)) {
+      try {
+        let blob;
+        if (svg) blob = new Blob([svg], { type: 'image/svg+xml' });
+        else if (embedded) blob = await (await fetch(path)).blob();
+        else {
+          const get = entry(path);
+          const type = types.get(path) || IMAGE_TYPES[path.split('.').at(-1).toLowerCase()];
+          if (!get || !EPUB_IMAGE_TYPE.test(type)) return;
+          blob = new Blob([await get()], { type });
+        }
+        if (!EPUB_IMAGE_TYPE.test(blob.type)) return;
+        assetIds.set(key, assets.push(await imageAsset(blob)) - 1);
+      } catch {
+        // A missing or unreadable illustration shouldn't prevent reading the rest of the book.
+        return;
+      }
+    }
+    placements.push({ offset: offset + at, asset: assetIds.get(key), alt });
+  };
   for (const ref of opf.querySelectorAll('spine > itemref')) {
     const item = items.get(ref.getAttribute('idref'));
-    if (!item || !/html/.test(item.getAttribute('media-type') || '')) continue;
-    const href = new URL(item.getAttribute('href'), `http://x/${base}`).pathname.slice(1);
-    const doc = xml(await read(href), 'text/html'); // HTML parsing tolerates sloppy XHTML
-    doc.querySelectorAll('script,style,head,nav,rt').forEach((n) => n.remove());
-    doc.body?.querySelectorAll(block).forEach((n) => n.after('\n')); // keep paragraph breaks
-    const text = (doc.body?.textContent || '').split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n');
-    if (text) parts.push(text);
+    if (!item?.path) continue;
+    if (EPUB_IMAGE_TYPE.test(item.type)) {
+      await addPicture({ href: '/' + item.path, alt: '', offset: 0 }, item.path);
+      continue;
+    }
+    if (!/html/.test(item.type)) continue;
+    const doc = xml(await read(item.path), 'text/html'); // HTML parsing tolerates sloppy XHTML
+    const chapter = epubChapter(doc);
+    for (const picture of chapter.images) await addPicture(picture, item.path);
+    if (chapter.text) {
+      parts.push(chapter.text);
+      // parse joins neighboring paragraphs with one newline, including across chapters.
+      offset += chapter.text.length + 1;
+    }
   }
   if (!parts.length) throw new Error('No readable text was found in this EPUB.');
-  return parts.join(`\n${PAGE_BREAK}\n`); // chapters start new pages, see parse
+  for (const picture of placements) picture.offset = Math.min(picture.offset, offset - 1);
+  return { text: parts.join(`\n${PAGE_BREAK}\n`), images: placements.length ? { assets, placements } : undefined };
 }
 
 async function openEpub(file) {
-  if (!file) return;
+  if (!file || $('openEpub').disabled) return;
   composeError(null);
   $('openEpub').disabled = true;
+  $('go').disabled = true;
   try {
-    $('input').value = await epubText(file);
-    onInput();
+    const draft = await readEpub(file);
+    if ($('compose').hidden) return;
+    epubDraft = draft;
+    $('input').value = draft.text;
     $('input').scrollTop = 0;
-  } catch (e) { composeError(e); } finally { $('openEpub').disabled = false; }
+  } catch (e) { composeError(e); } finally {
+    $('openEpub').disabled = false;
+    onInput();
+  }
 }
 $('openEpub').onclick = () => $('epubFile').click();
 $('epubFile').onchange = () => { openEpub($('epubFile').files[0]); $('epubFile').value = ''; };
