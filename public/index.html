@@ -2081,11 +2081,15 @@ function measuredEpubStyles(frame, chapter, css) {
       target.append(el);
     }
   };
-  const style = doc.createElement('style');
-  style.textContent = 'html{font-size:16px}body{margin:0;text-align:justify}p{margin:0 0 .65em}' +
-    'div,section,article{margin:0 0 .65em}blockquote{margin:0.65em 1.5em}figcaption{margin:.45em 0}\n' + css.join('\n');
-  doc.head.querySelector('style')?.remove();
-  doc.head.append(style);
+  const defaults = 'html{font-size:16px}body{margin:0;text-align:justify}p{margin:0 0 .65em}' +
+    'div,section,article{margin:0 0 .65em}blockquote{margin:0.65em 1.5em}figcaption{margin:.45em 0}';
+  doc.head.querySelectorAll('style').forEach((style) => style.remove());
+  // Keep each stylesheet's namespace declarations at the start of its own rules.
+  for (const source of [defaults, ...css]) {
+    const style = doc.createElement('style');
+    style.textContent = source;
+    doc.head.append(style);
+  }
   const body = doc.createElement('body');
   for (const attribute of [...doc.documentElement.attributes]) doc.documentElement.removeAttribute(attribute.name);
   copyAttributes(chapter.documentElement, doc.documentElement);
@@ -2122,6 +2126,7 @@ function epubBlockStyle(block, measured) {
   const css = measured(element);
   const size = styleSize(css);
   const inEm = (value) => (parseFloat(value) || 0) / size;
+  const lineHeight = inEm(css.lineHeight) || 1.4;
   const quote = element.closest('blockquote');
   const tag = epubHeading(element) ?? (quote ? 'blockquote' : element.localName === 'figcaption' ? 'figcaption' : 'p');
   const quoteStyle = quote && quote !== element ? measured(quote) : null;
@@ -2130,7 +2135,7 @@ function epubBlockStyle(block, measured) {
     weight: styleWeight(css),
     slant: styleSlant(css),
     before: block.continued ? 0 : boundedStyle(inEm(css.marginTop), 0, 3),
-    after: block.lineBreak ? 0 : boundedStyle(inEm(css.marginBottom), 0, 3),
+    after: boundedStyle(block.lineBreaks ? (block.lineBreaks - 1) * lineHeight : inEm(css.marginBottom), 0, 3),
     leading: boundedStyle(inEm(css.marginLeft) + inEm(css.paddingLeft) + inEm(quoteStyle?.marginLeft), 0, 5),
     trailing: boundedStyle(inEm(css.marginRight) + inEm(css.paddingRight) + inEm(quoteStyle?.marginRight), 0, 5),
     indent: block.continued ? 0 : boundedStyle(inEm(css.textIndent), -5, 5),
@@ -2219,11 +2224,11 @@ function epubChapter(doc, measured) {
 
   const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_COMMENT | NodeFilter.SHOW_ELEMENT);
   const runs = [], images = [], blocks = [], spans = [];
-  let length = 0, current, lineBreak = false;
+  let length = 0, current, lineBreaks = 0;
   while (walker.nextNode()) {
     const node = walker.currentNode;
     if (pictures.has(node)) images.push({ ...pictures.get(node), at: length });
-    if (node.nodeName === 'BR') lineBreak = true;
+    if (node.nodeName === 'BR') lineBreaks++;
     if (node.nodeType !== Node.TEXT_NODE) continue;
     runs.push(node.data);
     const content = node.data.trimStart(), text = content.trimEnd();
@@ -2232,15 +2237,15 @@ function epubChapter(doc, measured) {
       const owner = element.closest(EPUB_BLOCKS);
       const start = length + node.length - content.length;
       const end = start + text.length;
-      if (current?.element !== owner || lineBreak) {
-        const continued = lineBreak && current?.element === owner;
-        if (continued) current.lineBreak = true;
+      if (current?.element !== owner || lineBreaks) {
+        const continued = lineBreaks > 0 && current?.element === owner;
+        if (continued) current.lineBreaks = lineBreaks;
         current = { element: owner, start, end, continued };
         blocks.push(current);
       } else current.end = end;
       const style = epubInlineStyle(element, owner, measured);
       if (Object.keys(style).length) spans.push({ start, end, style });
-      lineBreak = false;
+      lineBreaks = 0;
     }
     length += node.length;
   }
